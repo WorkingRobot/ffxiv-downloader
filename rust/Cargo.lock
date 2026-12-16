@@ -3218,6 +3218,7 @@ dependencies = [
  "jiff",
  "log",
  "multer",
+ "prometheus",
  "reqwest",
  "reqwest-leaky-bucket",
  "reqwest-middleware",

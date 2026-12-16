@@ -31,3 +31,4 @@ crc32fast = "1"
 multer ={ version = "3", features = ["log", "tokio-io"] }
 http-content-range = "0.2"
 graphql_client = "0.16"
+prometheus = { version = "0.14", default-features = false }

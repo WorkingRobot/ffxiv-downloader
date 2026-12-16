@@ -215,12 +215,12 @@ impl Server {
             .with_flush_on_close(true);
 
         #[cfg(feature = "prometheus")]
-        let cache = match prometheus_registry {
+        let cache = match &prometheus_registry {
             Some(prometheus_registry) => {
                 use mixtrics::registry::prometheus::PrometheusMetricsRegistry;
 
                 cache.with_metrics_registry(Box::new(PrometheusMetricsRegistry::new(
-                    prometheus_registry,
+                    prometheus_registry.clone(),
                 )))
             }
             None => cache,
@@ -269,6 +269,10 @@ impl Server {
             .context("Failed to create HTTP client")?;
 
         let downloader = Downloader::new(max_concurrent_downloads)?;
+        #[cfg(feature = "prometheus")]
+        if let Some(prometheus_registry) = &prometheus_registry {
+            downloader.register_metrics(prometheus_registry)?;
+        }
 
         let clut_cache = Cache::builder()
             .max_capacity(clut_ram_bytes)

@@ -6,8 +6,11 @@ use flate2::read::DeflateDecoder;
 use futures::{FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt, future, stream};
 use http_content_range::{ContentRange, ContentRangeBytes};
 use multer::Multipart;
+use prometheus::{
+    Histogram, HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts, Registry,
+};
 use reqwest::{
-    Client, StatusCode,
+    Client, Response, StatusCode,
     header::{self, HeaderMap},
 };
 use reqwest_leaky_bucket::leaky_bucket::RateLimiter;
@@ -16,7 +19,7 @@ use reqwest_retry::{Jitter, RetryTransientMiddleware, policies::ExponentialBacko
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use std::{fmt, io::Read, slice};
 use tokio::sync::Semaphore;
@@ -25,6 +28,9 @@ use tokio_util::io::StreamReader;
 const MAX_RANGE_HEADER_SIZE: usize = 8800;
 const MAX_RANGES_PER_REQUEST: usize = 400;
 const MIN_RANGE_DISTANCE: u64 = 1 << 9;
+const BODY_ATTEMPTS: u32 = 4;
+/// How long a host's refusal holds before it is asked for a full batch again.
+const AT_ONCE_RECHECK: Duration = Duration::from_secs(60 * 60);
 
 /// Reference to a `DataRef` by its indices
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -143,7 +149,80 @@ pub struct Downloader {
     /// How many ranges a host will answer at once, where it has refused more. The Chinese CDN
     /// takes 32 and answers a 33rd with a 416 whatever their offsets, so what it bounds is the
     /// count rather than the header's length.
-    at_once: Mutex<HashMap<String, usize>>,
+    at_once: Mutex<HashMap<String, (usize, Instant)>>,
+    metrics: Metrics,
+}
+
+#[derive(Debug, Clone)]
+struct Metrics {
+    requests: IntCounterVec,
+    ranges: IntCounterVec,
+    bytes: IntCounterVec,
+    body_retries: IntCounterVec,
+    duration: HistogramVec,
+    queue_wait: Histogram,
+    at_once: IntGaugeVec,
+}
+
+impl Metrics {
+    fn new() -> prometheus::Result<Self> {
+        let buckets = vec![
+            0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0,
+        ];
+        Ok(Self {
+            requests: IntCounterVec::new(
+                Opts::new("xiv_dl_requests_total", "Patch requests by host and status"),
+                &["host", "status"],
+            )?,
+            ranges: IntCounterVec::new(
+                Opts::new("xiv_dl_ranges_total", "Patch ranges received"),
+                &["host"],
+            )?,
+            bytes: IntCounterVec::new(
+                Opts::new("xiv_dl_bytes_total", "Patch bytes received"),
+                &["host"],
+            )?,
+            body_retries: IntCounterVec::new(
+                Opts::new(
+                    "xiv_dl_body_retries_total",
+                    "Responses cut off before every range was read",
+                ),
+                &["host"],
+            )?,
+            duration: HistogramVec::new(
+                HistogramOpts::new(
+                    "xiv_dl_request_duration_seconds",
+                    "Patch request time from send to body read, rate limiting included",
+                )
+                .buckets(buckets.clone()),
+                &["host"],
+            )?,
+            queue_wait: Histogram::with_opts(
+                HistogramOpts::new(
+                    "xiv_dl_queue_wait_seconds",
+                    "Time spent waiting for a download slot",
+                )
+                .buckets(buckets),
+            )?,
+            at_once: IntGaugeVec::new(
+                Opts::new(
+                    "xiv_dl_ranges_at_once",
+                    "Ranges a host is asked for per request, where it has refused more",
+                ),
+                &["host"],
+            )?,
+        })
+    }
+
+    fn register(&self, registry: &Registry) -> prometheus::Result<()> {
+        registry.register(Box::new(self.requests.clone()))?;
+        registry.register(Box::new(self.ranges.clone()))?;
+        registry.register(Box::new(self.bytes.clone()))?;
+        registry.register(Box::new(self.body_retries.clone()))?;
+        registry.register(Box::new(self.duration.clone()))?;
+        registry.register(Box::new(self.queue_wait.clone()))?;
+        registry.register(Box::new(self.at_once.clone()))
+    }
 }
 
 impl Downloader {
@@ -177,20 +256,41 @@ impl Downloader {
             client,
             semaphore: Semaphore::new(max_concurrent_downloads),
             at_once: Mutex::default(),
+            metrics: Metrics::new()?,
         })
     }
 
+    pub fn register_metrics(&self, registry: &Registry) -> prometheus::Result<()> {
+        self.metrics.register(registry)
+    }
+
     fn at_once(&self, url: &str) -> usize {
-        host(url)
-            .and_then(|host| self.at_once.lock().unwrap().get(&host).copied())
-            .unwrap_or(MAX_RANGES_PER_REQUEST)
+        let Some(host) = host(url) else {
+            return MAX_RANGES_PER_REQUEST;
+        };
+        let held = &mut *self.at_once.lock().unwrap();
+        match held.get(&host) {
+            Some(&(at_once, since)) if since.elapsed() < AT_ONCE_RECHECK => at_once,
+            Some(_) => {
+                held.remove(&host);
+                self.metrics.at_once.remove_label_values(&[&host]).ok();
+                MAX_RANGES_PER_REQUEST
+            }
+            None => MAX_RANGES_PER_REQUEST,
+        }
     }
 
     fn serves_fewer(&self, url: &str, at_once: usize) {
         if let Some(host) = host(url) {
             let held = &mut *self.at_once.lock().unwrap();
-            let known = held.entry(host).or_insert(at_once);
-            *known = (*known).min(at_once);
+            let known = held
+                .entry(host.clone())
+                .or_insert((at_once, Instant::now()));
+            *known = (known.0.min(at_once), Instant::now());
+            self.metrics
+                .at_once
+                .with_label_values(&[&host])
+                .set(known.0 as i64);
         }
     }
 
@@ -295,7 +395,7 @@ impl Downloader {
         url: &str,
         ranges: &[MergedRange],
     ) -> Result<Vec<(MergedRange, Bytes)>> {
-        let parts = self.request_ranges(url, ranges).await?;
+        let parts = self.request_ranges(url, ranges, 0).await?;
         let paired = Self::pair_with_ranges(ranges, parts)?;
         // A server may answer a request for several ranges with only one of them, which pairs up
         // cleanly and leaves the refs behind the rest holding no data at all.
@@ -312,8 +412,14 @@ impl Downloader {
         &self,
         url: &str,
         ranges: &[MergedRange],
+        attempt: u32,
     ) -> Result<Vec<(ContentRangeBytes, Bytes)>> {
+        let host = host(url).unwrap_or_default();
+        let queued = Instant::now();
         let permit = self.semaphore.acquire().await?;
+        self.metrics
+            .queue_wait
+            .observe(queued.elapsed().as_secs_f64());
         let header = RangeBatch(ranges.to_vec()).to_range_header();
         log::debug!(
             "Downloading {} ({:.2} MiB; {} ranges) {}",
@@ -323,13 +429,23 @@ impl Downloader {
             self.semaphore.available_permits()
         );
 
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let response = self
             .client
             .get(url)
             .header(header::RANGE, header)
             .send()
-            .await?;
+            .await
+            .inspect_err(|_| {
+                self.metrics
+                    .requests
+                    .with_label_values(&[host.as_str(), "error"])
+                    .inc();
+            })?;
+        self.metrics
+            .requests
+            .with_label_values(&[host.as_str(), response.status().as_str()])
+            .inc();
 
         // A host that will only serve so many ranges at once refuses the whole request, rather
         // than answering with the ones it will serve. Every ref is in the patch it names, so the
@@ -350,7 +466,7 @@ impl Downloader {
             let mut rest = ranges;
             while !rest.is_empty() {
                 let (head, tail) = rest.split_at(self.at_once(url).min(rest.len()));
-                parts.extend(Box::pin(self.request_ranges(url, head)).await?);
+                parts.extend(Box::pin(self.request_ranges(url, head, attempt)).await?);
                 rest = tail;
             }
             return Ok(parts);
@@ -370,38 +486,92 @@ impl Downloader {
             );
             let mut parts = Vec::with_capacity(ranges.len());
             for range in ranges {
-                parts.extend(Box::pin(self.request_ranges(url, slice::from_ref(range))).await?);
+                parts.extend(
+                    Box::pin(self.request_ranges(url, slice::from_ref(range), attempt)).await?,
+                );
             }
             return Ok(parts);
         }
 
+        let mut parts = Vec::with_capacity(ranges.len());
+        let read = Self::read_parts(response, &mut parts).await;
+        drop(permit);
+
+        let bytes = parts.iter().map(|(_, b)| b.len()).sum::<usize>();
+        self.metrics
+            .ranges
+            .with_label_values(&[host.as_str()])
+            .inc_by(parts.len() as u64);
+        self.metrics
+            .bytes
+            .with_label_values(&[host.as_str()])
+            .inc_by(bytes as u64);
+        self.metrics
+            .duration
+            .with_label_values(&[host.as_str()])
+            .observe(started.elapsed().as_secs_f64());
+        log::debug!(
+            "Downloaded {:.2} MiB in {:.2}ms",
+            bytes as f64 / (1 << 20) as f64,
+            started.elapsed().as_secs_f32() * 1000.0
+        );
+
+        // Akamai ends a multi-range response by closing the connection, so a cut reads as an
+        // early end of body. Parts read before the cut are whole.
+        if let Err(err) = read {
+            let missing = ranges
+                .iter()
+                .filter(|r| {
+                    !parts
+                        .iter()
+                        .any(|(c, _)| c.first_byte == r.offset && c.last_byte == r.end())
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if missing.is_empty() {
+                return Ok(parts);
+            }
+            if attempt + 1 >= BODY_ATTEMPTS {
+                return Err(err.context(format!("{url} cut off {BODY_ATTEMPTS} times")));
+            }
+            log::warn!(
+                "{url} cut off after {} of {} ranges ({err:#}); asking for the rest",
+                ranges.len() - missing.len(),
+                ranges.len()
+            );
+            self.metrics
+                .body_retries
+                .with_label_values(&[host.as_str()])
+                .inc();
+            tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+            parts.extend(Box::pin(self.request_ranges(url, &missing, attempt + 1)).await?);
+        }
+        Ok(parts)
+    }
+
+    async fn read_parts(
+        response: Response,
+        parts: &mut Vec<(ContentRangeBytes, Bytes)>,
+    ) -> Result<()> {
         let boundary = response
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .and_then(Self::byteranges_boundary);
 
-        if let Some(boundary) = boundary {
-            let reader = StreamReader::new(response.bytes_stream().map_err(std::io::Error::other));
-            let mut multipart = Multipart::with_reader(reader, boundary);
-            let mut parts = Vec::with_capacity(ranges.len());
-            while let Some(field) = multipart.next_field().await? {
-                let content_range = Self::get_content_range_bytes(field.headers())?;
-                parts.push((content_range, field.bytes().await?));
-            }
-            drop(permit);
-            return Ok(parts);
-        }
+        let Some(boundary) = boundary else {
+            let content_range = Self::get_content_range_bytes(response.headers())?;
+            parts.push((content_range, response.bytes().await?));
+            return Ok(());
+        };
 
-        let content_range = Self::get_content_range_bytes(response.headers())?;
-        let bytes = response.bytes().await?;
-        log::debug!(
-            "Downloaded {:.2} MiB in {:.2}ms",
-            bytes.len() as f64 / (1 << 20) as f64,
-            started.elapsed().as_secs_f32() * 1000.0
-        );
-        drop(permit);
-        Ok(vec![(content_range, bytes)])
+        let reader = StreamReader::new(response.bytes_stream().map_err(std::io::Error::other));
+        let mut multipart = Multipart::with_reader(reader, boundary);
+        while let Some(field) = multipart.next_field().await? {
+            let content_range = Self::get_content_range_bytes(field.headers())?;
+            parts.push((content_range, field.bytes().await?));
+        }
+        Ok(())
     }
 
     fn byteranges_boundary(content_type: &str) -> Option<String> {
@@ -531,6 +701,127 @@ mod tests {
             Downloader::byteranges_boundary("multipart/form-data; boundary=x"),
             None
         );
+    }
+
+    const PATCH_LEN: usize = 4096;
+
+    fn patch_bytes() -> Vec<u8> {
+        (0..=255u8).cycle().take(PATCH_LEN).collect()
+    }
+
+    fn multipart_head(start: usize, len: usize) -> Vec<u8> {
+        format!(
+            "--B\r\nContent-Range: bytes {start}-{}/{PATCH_LEN}\r\n\r\n",
+            start + len - 1
+        )
+        .into_bytes()
+    }
+
+    /// Serves `responses` to successive connections, closing each after writing it, and returns
+    /// the `Range` header of every request.
+    async fn serve(responses: Vec<Vec<u8>>) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/x.patch", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut asked = vec![];
+            for response in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = vec![0; 4096];
+                let n = socket.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..n]).to_lowercase();
+                asked.extend(
+                    request
+                        .lines()
+                        .find_map(|l| l.strip_prefix("range: "))
+                        .map(|r| r.trim().to_owned()),
+                );
+                socket.write_all(&response).await.unwrap();
+            }
+            asked
+        });
+        (url, server)
+    }
+
+    fn multipart_response(body: Vec<u8>) -> Vec<u8> {
+        let mut response = b"HTTP/1.1 206 Partial Content\r\nContent-Type: multipart/byteranges; boundary=B\r\nConnection: close\r\n\r\n".to_vec();
+        response.extend(body);
+        response
+    }
+
+    fn two_ranges() -> [MergedRange; 2] {
+        [
+            MergedRange::new(patch_ref(0, 100)),
+            MergedRange::new(patch_ref(2000, 100)),
+        ]
+    }
+
+    #[tokio::test]
+    async fn asks_again_for_the_ranges_a_cut_off_body_left_out() {
+        let data = patch_bytes();
+        let mut cut = multipart_head(0, 100);
+        cut.extend_from_slice(&data[0..100]);
+        cut.extend_from_slice(b"\r\n");
+        cut.extend(multipart_head(2000, 100));
+        cut.extend_from_slice(&data[2000..2050]);
+        let mut rest = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2000-2099/{PATCH_LEN}\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        rest.extend_from_slice(&data[2000..2100]);
+
+        let (url, server) = serve(vec![multipart_response(cut), rest]).await;
+        let fetched = Downloader::new(1)
+            .unwrap()
+            .fetch_ranges(&url, &two_ranges())
+            .await
+            .unwrap();
+        assert_eq!(
+            server.await.unwrap(),
+            ["bytes=0-99,2000-2099", "bytes=2000-2099"]
+        );
+        for (range, bytes) in fetched {
+            let start = range.offset as usize;
+            assert_eq!(bytes, data[start..start + 100]);
+        }
+    }
+
+    #[tokio::test]
+    async fn keeps_a_body_cut_off_after_its_last_part() {
+        let data = patch_bytes();
+        let mut body = vec![];
+        for start in [0, 2000] {
+            body.extend(multipart_head(start, 100));
+            body.extend_from_slice(&data[start..start + 100]);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"--B");
+
+        let (url, server) = serve(vec![multipart_response(body)]).await;
+        let fetched = Downloader::new(1)
+            .unwrap()
+            .fetch_ranges(&url, &two_ranges())
+            .await
+            .unwrap();
+        assert_eq!(server.await.unwrap(), ["bytes=0-99,2000-2099"]);
+        assert_eq!(fetched.len(), 2);
+    }
+
+    #[test]
+    fn asks_a_host_for_a_full_batch_again_once_its_refusal_is_old() {
+        let downloader = Downloader::new(1).unwrap();
+        let url = "http://patch-dl.example/x.patch";
+        downloader.serves_fewer(url, 1);
+        assert_eq!(downloader.at_once(url), 1);
+        downloader
+            .at_once
+            .lock()
+            .unwrap()
+            .get_mut("patch-dl.example")
+            .unwrap()
+            .1 -= AT_ONCE_RECHECK;
+        assert_eq!(downloader.at_once(url), MAX_RANGES_PER_REQUEST);
     }
 
     #[test]
