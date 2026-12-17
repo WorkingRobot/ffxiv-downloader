@@ -146,9 +146,9 @@ impl fmt::Display for RangeBatch {
 pub struct Downloader {
     client: ClientWithMiddleware,
     semaphore: Semaphore,
-    /// How many ranges a host will answer at once, where it has refused more. The Chinese CDN
-    /// takes 32 and answers a 33rd with a 416 whatever their offsets, so what it bounds is the
-    /// count rather than the header's length.
+    /// How many ranges a host, or one patch on it, will answer at once, where it has refused
+    /// more. The Chinese CDN takes 32 and answers a 33rd with a 416 whatever their offsets, so
+    /// what it bounds is the count rather than the header's length.
     at_once: Mutex<HashMap<String, (usize, Instant)>>,
     metrics: Metrics,
 }
@@ -207,9 +207,9 @@ impl Metrics {
             at_once: IntGaugeVec::new(
                 Opts::new(
                     "xiv_dl_ranges_at_once",
-                    "Ranges a host is asked for per request, where it has refused more",
+                    "Ranges a host or patch is asked for per request, where it has refused more",
                 ),
-                &["host"],
+                &["scope"],
             )?,
         })
     }
@@ -265,33 +265,33 @@ impl Downloader {
     }
 
     fn at_once(&self, url: &str) -> usize {
-        let Some(host) = host(url) else {
-            return MAX_RANGES_PER_REQUEST;
-        };
         let held = &mut *self.at_once.lock().unwrap();
-        match held.get(&host) {
-            Some(&(at_once, since)) if since.elapsed() < AT_ONCE_RECHECK => at_once,
-            Some(_) => {
-                held.remove(&host);
-                self.metrics.at_once.remove_label_values(&[&host]).ok();
-                MAX_RANGES_PER_REQUEST
-            }
-            None => MAX_RANGES_PER_REQUEST,
-        }
+        [Some(url.to_owned()), host(url)]
+            .into_iter()
+            .flatten()
+            .filter_map(|scope| match held.get(&scope) {
+                Some(&(at_once, since)) if since.elapsed() < AT_ONCE_RECHECK => Some(at_once),
+                Some(_) => {
+                    held.remove(&scope);
+                    self.metrics.at_once.remove_label_values(&[&scope]).ok();
+                    None
+                }
+                None => None,
+            })
+            .min()
+            .unwrap_or(MAX_RANGES_PER_REQUEST)
     }
 
-    fn serves_fewer(&self, url: &str, at_once: usize) {
-        if let Some(host) = host(url) {
-            let held = &mut *self.at_once.lock().unwrap();
-            let known = held
-                .entry(host.clone())
-                .or_insert((at_once, Instant::now()));
-            *known = (known.0.min(at_once), Instant::now());
-            self.metrics
-                .at_once
-                .with_label_values(&[&host])
-                .set(known.0 as i64);
-        }
+    fn serves_fewer(&self, scope: String, at_once: usize) {
+        let held = &mut *self.at_once.lock().unwrap();
+        let known = held
+            .entry(scope.clone())
+            .or_insert((at_once, Instant::now()));
+        *known = (known.0.min(at_once), Instant::now());
+        self.metrics
+            .at_once
+            .with_label_values(&[&scope])
+            .set(known.0 as i64);
     }
 
     pub fn get_patch_data<'a>(
@@ -450,17 +450,17 @@ impl Downloader {
         // A host that will only serve so many ranges at once refuses the whole request, rather
         // than answering with the ones it will serve. Every ref is in the patch it names, so the
         // count is the only thing a refusal can be about: back off, remember it, and ask again.
-        // The Taiwanese CDN refuses with 503 instead, and only for ranges past a point that
-        // varies by file, so nothing smaller than one range at a time is dependably served.
+        // A 503 refuses ranges past a point that varies by file, on the Taiwanese CDN and on
+        // Akamai alike, so only that file is asked one range at a time.
         let refused = match response.status() {
-            StatusCode::RANGE_NOT_SATISFIABLE => Some(ranges.len() * 4 / 5),
-            StatusCode::SERVICE_UNAVAILABLE => Some(1),
+            StatusCode::RANGE_NOT_SATISFIABLE => Some((host.clone(), ranges.len() * 4 / 5)),
+            StatusCode::SERVICE_UNAVAILABLE => Some((url.to_owned(), 1)),
             _ => None,
         };
-        if let Some(at_once) = refused.filter(|_| ranges.len() > 1) {
+        if let Some((scope, at_once)) = refused.filter(|_| ranges.len() > 1) {
             drop(response);
             drop(permit);
-            self.serves_fewer(url, at_once);
+            self.serves_fewer(scope, at_once);
             log::debug!("{url} refused {} ranges at once", ranges.len());
             let mut parts = Vec::with_capacity(ranges.len());
             let mut rest = ranges;
@@ -812,7 +812,7 @@ mod tests {
     fn asks_a_host_for_a_full_batch_again_once_its_refusal_is_old() {
         let downloader = Downloader::new(1).unwrap();
         let url = "http://patch-dl.example/x.patch";
-        downloader.serves_fewer(url, 1);
+        downloader.serves_fewer("patch-dl.example".to_owned(), 1);
         assert_eq!(downloader.at_once(url), 1);
         downloader
             .at_once
@@ -822,6 +822,18 @@ mod tests {
             .unwrap()
             .1 -= AT_ONCE_RECHECK;
         assert_eq!(downloader.at_once(url), MAX_RANGES_PER_REQUEST);
+    }
+
+    #[test]
+    fn holds_a_patch_refusal_to_that_patch() {
+        let downloader = Downloader::new(1).unwrap();
+        let url = "http://patch-dl.example/x.patch";
+        downloader.serves_fewer(url.to_owned(), 1);
+        assert_eq!(downloader.at_once(url), 1);
+        assert_eq!(
+            downloader.at_once("http://patch-dl.example/y.patch"),
+            MAX_RANGES_PER_REQUEST
+        );
     }
 
     #[test]
